@@ -125,6 +125,12 @@
     cursor: pointer; transition: all 0.2s;
     text-decoration: none; white-space: nowrap;
   }
+  .btn:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+    transform: none !important;
+    box-shadow: none !important;
+  }
   .btn-primary {
     background: var(--red); color: white; width: 100%;
     font-size: 15px; padding: 15px;
@@ -168,6 +174,13 @@
     accent-color: var(--red);
     cursor: pointer;
   }
+  .storage-hint {
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--gray-500);
+  }
+  .storage-hint.ok { color: #2E7D32; }
+  .storage-hint.warn { color: var(--red-dark); }
 
   /* ========== APP LAYOUT ========== */
   #app { display: none; min-height: 100vh; flex-direction: column; }
@@ -576,8 +589,9 @@
         <input type="checkbox" id="rememberPassword">
         <span>Запомнить пароль на этом устройстве</span>
       </label>
+      <div id="storageModeHint" class="storage-hint">Режим хранения: локально (браузер)</div>
     </div>
-    <button class="btn btn-primary" onclick="doLogin()">🔑 Войти в систему</button>
+    <button id="loginBtn" class="btn btn-primary" onclick="doLogin()">🔑 Войти в систему</button>
   </div>
 </div>
 
@@ -1012,6 +1026,7 @@
   transition:all 0.3s;pointer-events:none;
 "></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
 // ============================================================
 //  DATA STORE
@@ -1020,6 +1035,47 @@ const STORE_KEY = 'klubnichka_db_v1';
 const LEGACY_STORE_KEYS = ['klubnichka_v3'];
 const AUTH_KEY = 'klubnichka_saved_auth_v1';
 const DB_VERSION = 1;
+// Fill these 2 values from Supabase Project Settings -> API
+const SUPABASE_URL = 'https://mztznssbnuyaememhbsu.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_secret_bSlGbAwCnr-zJdGlknGQeA_7HZL9W6y';
+const SUPABASE_TABLE = 'klubnichka_state';
+const SUPABASE_ROW_ID = 'main';
+
+let cloudSaveTimer = null;
+let cloudSyncRunning = false;
+
+function setStorageModeHint(text, tone = '') {
+  const el = document.getElementById('storageModeHint');
+  if (!el) return;
+  el.textContent = text;
+  el.className = `storage-hint${tone ? ` ${tone}` : ''}`;
+}
+
+function isSupabaseConfigured() {
+  const hasClient = Boolean(window.supabase && typeof window.supabase.createClient === 'function');
+  const hasUrl = /^https:\/\/.+\.supabase\.co$/i.test(SUPABASE_URL) && !SUPABASE_URL.includes('YOUR-PROJECT');
+  const key = String(SUPABASE_ANON_KEY || '').trim();
+  const hasKey = key.length > 20 && !key.includes('YOUR_SUPABASE_ANON_KEY');
+  return hasClient && hasUrl && hasKey;
+}
+
+function createSupabaseClient() {
+  if (!isSupabaseConfigured()) return null;
+  try {
+    return window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+    });
+  } catch (e) {
+    console.error('Supabase init error:', e);
+    return null;
+  }
+}
+
+const supabaseClient = createSupabaseClient();
 
 function normalizeDB(data) {
   const source = data && typeof data === 'object' ? data : {};
@@ -1063,6 +1119,49 @@ function loadStore() {
   return null;
 }
 
+async function loadCloudStore() {
+  if (!supabaseClient) return null;
+  const { data, error } = await supabaseClient
+    .from(SUPABASE_TABLE)
+    .select('payload')
+    .eq('id', SUPABASE_ROW_ID)
+    .maybeSingle();
+  if (error) throw error;
+  if (!data || !data.payload) return null;
+  return normalizeDB(data.payload);
+}
+
+async function saveCloudStore() {
+  if (!supabaseClient || cloudSyncRunning) return false;
+  cloudSyncRunning = true;
+  try {
+    const payload = normalizeDB(db);
+    const { error } = await supabaseClient
+      .from(SUPABASE_TABLE)
+      .upsert({
+        id: SUPABASE_ROW_ID,
+        payload,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'id' });
+    if (error) throw error;
+    return true;
+  } catch (e) {
+    console.error('Cloud save error:', e);
+    setStorageModeHint('Режим хранения: ошибка облака, работаем локально', 'warn');
+    return false;
+  } finally {
+    cloudSyncRunning = false;
+  }
+}
+
+function queueCloudSave() {
+  if (!supabaseClient) return;
+  if (cloudSaveTimer) clearTimeout(cloudSaveTimer);
+  cloudSaveTimer = setTimeout(() => {
+    saveCloudStore();
+  }, 500);
+}
+
 function saveStore() {
   if (!db.meta) {
     db.meta = { version: DB_VERSION, createdAt: Date.now(), updatedAt: Date.now() };
@@ -1070,6 +1169,7 @@ function saveStore() {
   db.meta.version = DB_VERSION;
   db.meta.updatedAt = Date.now();
   localStorage.setItem(STORE_KEY, JSON.stringify(db));
+  queueCloudSave();
 }
 
 function loadSavedAuth() {
@@ -1106,6 +1206,27 @@ function applySavedAuth() {
   document.getElementById('loginUser').value = saved.login;
   document.getElementById('loginPass').value = saved.pass;
   document.getElementById('rememberPassword').checked = saved.remember;
+}
+
+async function syncStoreFromCloud() {
+  if (!supabaseClient) {
+    setStorageModeHint('Режим хранения: локально (укажи Supabase ключи для облака)', 'warn');
+    return;
+  }
+  try {
+    const cloudDB = await loadCloudStore();
+    if (cloudDB) {
+      db = cloudDB;
+      localStorage.setItem(STORE_KEY, JSON.stringify(db));
+      setStorageModeHint('Режим хранения: облако Supabase + локальный кэш', 'ok');
+      return;
+    }
+    await saveCloudStore();
+    setStorageModeHint('Режим хранения: облако Supabase + локальный кэш', 'ok');
+  } catch (e) {
+    console.error('Cloud load error:', e);
+    setStorageModeHint('Режим хранения: ошибка облака, работаем локально', 'warn');
+  }
 }
 
 // ============================================================
@@ -1146,7 +1267,8 @@ function initDB() {
 }
 
 let db = loadStore() || initDB();
-if (!localStorage.getItem(STORE_KEY)) saveStore();
+if (!localStorage.getItem(STORE_KEY)) localStorage.setItem(STORE_KEY, JSON.stringify(db));
+let appReady = false;
 
 // ============================================================
 //  STATE
@@ -1161,6 +1283,10 @@ let renamingLogin = null;
 //  AUTH
 // ============================================================
 function doLogin() {
+  if (!appReady) {
+    alert('Подождите, данные еще загружаются...');
+    return;
+  }
   const login = document.getElementById('loginUser').value.trim();
   const pass = document.getElementById('loginPass').value.trim();
   const remember = document.getElementById('rememberPassword').checked;
@@ -1915,15 +2041,29 @@ function renderSellerReceipt() {
 // ============================================================
 //  INIT
 // ============================================================
-applySavedAuth();
-const loginInput = document.getElementById('loginUser');
-const passInput = document.getElementById('loginPass');
-if (loginInput.value) {
-  passInput.focus();
-} else {
-  loginInput.focus();
+async function initApp() {
+  const loginBtn = document.getElementById('loginBtn');
+  if (loginBtn) {
+    loginBtn.disabled = true;
+    loginBtn.textContent = '⏳ Загрузка...';
+  }
+  applySavedAuth();
+  setStorageModeHint('Проверяю облачную базу...');
+  await syncStoreFromCloud();
+  appReady = true;
+  if (loginBtn) {
+    loginBtn.disabled = false;
+    loginBtn.textContent = '🔑 Войти в систему';
+  }
+  const loginInput = document.getElementById('loginUser');
+  const passInput = document.getElementById('loginPass');
+  if (loginInput.value) {
+    passInput.focus();
+  } else {
+    loginInput.focus();
+  }
 }
+initApp();
 </script>
 </body>
 </html>
-
